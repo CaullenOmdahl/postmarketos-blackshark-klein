@@ -1,0 +1,4 @@
+# UFS storage tuning for Black Shark 3 (Klein)
+# Disable kernel I/O scheduler — UFS has hardware command queuing
+# Increase read-ahead for faster sequential I/O
+ACTION=="add|change", KERNEL=="sda", SUBSYSTEM=="block", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="1024"

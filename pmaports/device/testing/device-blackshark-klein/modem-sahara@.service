@@ -1,0 +1,8 @@
+[Unit]
+Description=SDX55M modem SAHARA firmware download (%i)
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/modem-firmware-load.sh /dev/%i
+TimeoutStartSec=60

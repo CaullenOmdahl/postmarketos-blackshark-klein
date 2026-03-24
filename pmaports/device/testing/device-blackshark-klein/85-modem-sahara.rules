@@ -1,0 +1,3 @@
+# Trigger SAHARA firmware download when MHI FIREHOSE chardev appears
+# Uses systemd unit to avoid udev timeout (firmware download takes seconds)
+ACTION=="add", SUBSYSTEM=="wwan", ENV{DEVTYPE}=="wwan_port", ATTR{type}=="FIREHOSE", TAG+="systemd", ENV{SYSTEMD_WANTS}="modem-sahara@$name.service"

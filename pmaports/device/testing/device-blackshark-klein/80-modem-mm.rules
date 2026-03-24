@@ -1,0 +1,15 @@
+# ModemManager port configuration for external SDX55M modem on PCIe2
+# Control: QRTR (qrtr://3) — auto-detected by MM's qrtr-bus-watcher
+# Data: MHI net interfaces (mhi_swip0, mhi_hwip0)
+# WWAN: IGNORED — MHI WWAN QMI/MBIM ports use raw QMI framing,
+#   incompatible with QMUX framing that qmi-proxy sends. The proxy
+#   timeout cascade also kills the working QRTR path.
+ACTION!="add|change|move|bind", GOTO="mm_mhi_modem_end"
+
+# MHI network interfaces — group with QRTR-detected modem for data
+SUBSYSTEM=="net", DRIVERS=="mhi_net", ENV{ID_MM_QCOM_SOC}="1", ENV{ID_MM_PHYSDEV_UID}="qcom-soc"
+
+# MHI WWAN control ports — ignore (raw QMI, not QMUX compatible)
+SUBSYSTEM=="wwan", DRIVERS=="mhi_wwan_ctrl", ENV{ID_MM_PORT_IGNORE}="1"
+
+LABEL="mm_mhi_modem_end"

@@ -1,0 +1,141 @@
+--- a/drivers/bus/mhi/host/internal.h	2026-03-07 01:28:49.667688986 +0700
++++ b/drivers/bus/mhi/host/internal.h	2026-03-07 01:38:30.740177063 +0700
+@@ -74,7 +74,8 @@
+ 
+ #define MHI_IN_PBL(ee) (ee == MHI_EE_PBL || ee == MHI_EE_PTHRU || \
+ 			ee == MHI_EE_EDL)
+-#define MHI_POWER_UP_CAPABLE(ee) (MHI_IN_PBL(ee) || ee == MHI_EE_AMSS)
++#define MHI_POWER_UP_CAPABLE(ee) (MHI_IN_PBL(ee) || ee == MHI_EE_AMSS || \
++				  ee == MHI_EE_SBL)
+ #define MHI_FW_LOAD_CAPABLE(ee) (ee == MHI_EE_PBL || ee == MHI_EE_EDL)
+ #define MHI_IN_MISSION_MODE(ee) (ee == MHI_EE_AMSS || ee == MHI_EE_WFW || \
+ 				 ee == MHI_EE_FP)
+--- a/drivers/bus/mhi/host/boot.c	2026-03-07 01:28:49.667664456 +0700
++++ b/drivers/bus/mhi/host/boot.c	2026-03-07 01:28:53.627286070 +0700
+@@ -554,6 +554,22 @@
+ 	fw_sz = firmware->size;
+ 
+ skip_req_fw:
++	/*
++	 * Clear stale MHI context base addresses before BHI firmware load.
++	 * On warm reboot the modem retains MMIO register values from the
++	 * previous boot. After BHI loads sbl1.mbn, the modem SBL reads
++	 * CCABAP/ECABAP/CRCBAP to find host ring buffers. Stale IOVAs
++	 * from the previous boot's DMA allocations cause SMMU translation
++	 * faults. Zero these registers so the SBL finds no valid context
++	 * until mhi_init_mmio() programs fresh values.
++	 */
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CCABAP_LOWER, 0);
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CCABAP_HIGHER, 0);
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, ECABAP_LOWER, 0);
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, ECABAP_HIGHER, 0);
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CRCBAP_LOWER, 0);
++	mhi_write_reg(mhi_cntrl, mhi_cntrl->regs, CRCBAP_HIGHER, 0);
++
+ 	fw_load_type = mhi_fw_load_type_get(mhi_cntrl);
+ 	if (fw_load_type == MHI_FW_LOAD_BHIE)
+ 		ret = mhi_load_image_bhie(mhi_cntrl, fw_data, size);
+@@ -604,6 +620,26 @@
+ 		goto error_ready_state;
+ 	}
+ 
++	/*
++	 * If the device already transitioned to SBL during BHI firmware
++	 * download (before event rings were set up), the EE event was lost.
++	 * Check current EE and manually queue the SBL transition if needed.
++	 */
++	write_lock_irq(&mhi_cntrl->pm_lock);
++	if (MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {
++		enum mhi_ee_type current_ee = mhi_get_exec_env(mhi_cntrl);
++
++		if (current_ee == MHI_EE_SBL) {
++			mhi_cntrl->ee = current_ee;
++			write_unlock_irq(&mhi_cntrl->pm_lock);
++			dev_info(dev, "Device already in SBL, queuing transition\n");
++			mhi_queue_state_transition(mhi_cntrl,
++						   DEV_ST_TRANSITION_SBL);
++			return;
++		}
++	}
++	write_unlock_irq(&mhi_cntrl->pm_lock);
++
+ 	dev_info(dev, "Wait for device to enter SBL or Mission mode\n");
+ 	return;
+ 
+--- a/drivers/bus/mhi/host/main.c	2026-03-07 01:28:49.667712407 +0700
++++ b/drivers/bus/mhi/host/main.c	2026-03-07 01:50:44.819138670 +0700
+@@ -1466,10 +1466,22 @@
+ 			goto error_init_chan;
+ 	}
+
+-	ret = mhi_update_channel_state(mhi_cntrl, mhi_chan,
+-				       MHI_CH_STATE_TYPE_START);
+-	if (ret)
+-		goto error_pm_state;
++	/*
++	 * SBL channels on embedded modems: the device's SBL does not
++	 * process MHI command ring START commands (confirmed: 20s timeout).
++	 * Skip the START and directly mark the channel as enabled.
++	 */
++	if (mhi_cntrl->ee == MHI_EE_SBL &&
++	    (mhi_chan->ee_mask & BIT(MHI_EE_SBL))) {
++		write_lock_irq(&mhi_chan->lock);
++		mhi_chan->ch_state = MHI_CH_STATE_ENABLED;
++		write_unlock_irq(&mhi_chan->lock);
++	} else {
++		ret = mhi_update_channel_state(mhi_cntrl, mhi_chan,
++					       MHI_CH_STATE_TYPE_START);
++		if (ret)
++			goto error_pm_state;
++	}
+ 
+ 	if (mhi_chan->dir == DMA_FROM_DEVICE)
+ 		mhi_chan->pre_alloc = !!(flags & MHI_CH_INBOUND_ALLOC_BUFS);
+--- a/drivers/bus/mhi/host/pm.c	2026-03-07 01:28:49.667748688 +0700
++++ b/drivers/bus/mhi/host/pm.c	2026-03-07 01:37:33.993711390 +0700
+@@ -820,7 +820,18 @@
+ 		case DEV_ST_TRANSITION_SBL:
+ 			write_lock_irq(&mhi_cntrl->pm_lock);
+ 			mhi_cntrl->ee = MHI_EE_SBL;
++			/*
++			 * Embedded modems stay in SBL until the host
++			 * uploads firmware via SAHARA. Transition PM
++			 * to M0 so SBL channel drivers can call
++			 * mhi_device_get_sync() without timing out.
++			 */
++			if (mhi_cntrl->pm_state == MHI_PM_POR) {
++				mhi_cntrl->dev_state = MHI_STATE_M0;
++				mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0);
++			}
+ 			write_unlock_irq(&mhi_cntrl->pm_lock);
++			wake_up_all(&mhi_cntrl->state_event);
+ 			/*
+ 			 * The MHI devices are only created when the client
+ 			 * device switches its Execution Environment (EE) to
+@@ -841,6 +852,26 @@
+ 			break;
+ 		case DEV_ST_TRANSITION_READY:
+ 			mhi_ready_state_transition(mhi_cntrl);
++			/*
++			 * If the device was already in SBL when we powered
++			 * up, mhi_async_power_up queued READY (not PBL),
++			 * so mhi_fw_load_handler was never called. Check
++			 * EE after READY setup completes and queue the SBL
++			 * transition so PM reaches M0 and SBL devices are
++			 * created.
++			 */
++			write_lock_irq(&mhi_cntrl->pm_lock);
++			if (MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state)) {
++				enum mhi_ee_type ee;
++
++				ee = mhi_get_exec_env(mhi_cntrl);
++				write_unlock_irq(&mhi_cntrl->pm_lock);
++				if (ee == MHI_EE_SBL)
++					mhi_queue_state_transition(mhi_cntrl,
++						DEV_ST_TRANSITION_SBL);
++			} else {
++				write_unlock_irq(&mhi_cntrl->pm_lock);
++			}
+ 			break;
+ 		case DEV_ST_TRANSITION_SYS_ERR:
+ 			mhi_pm_sys_error_transition(mhi_cntrl);

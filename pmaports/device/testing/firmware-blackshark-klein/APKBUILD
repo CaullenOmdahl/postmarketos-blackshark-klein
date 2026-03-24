@@ -1,0 +1,135 @@
+pkgname=firmware-blackshark-klein
+pkgver=1
+pkgrel=0
+pkgdesc="Firmware for Black Shark 3 (klein)"
+url="https://postmarketos.org"
+arch="aarch64"
+license="proprietary"
+options="!check !strip !archcheck !tracedeps pmb:cross-native"
+subpackages="
+	$pkgname-adreno
+	$pkgname-adsp
+	$pkgname-cdsp
+	$pkgname-slpi
+	$pkgname-venus
+	$pkgname-touchscreen
+	$pkgname-ipa
+	$pkgname-hexagonfs
+	$pkgname-modem
+	$pkgname-initramfs
+"
+
+source="
+	blackshark-klein-firmware.tar.gz
+	30-modem-firmware.files
+"
+
+package() {
+	mkdir -p "$pkgdir"
+}
+
+adreno() {
+	pkgdesc="Black Shark 3 Adreno GPU firmware"
+	depends="firmware-qcom-adreno-a650"
+
+	install -Dm644 "$srcdir/sm8250/a650_zap.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+adsp() {
+	pkgdesc="Black Shark 3 ADSP firmware"
+
+	install -Dm644 "$srcdir/sm8250/adsp.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+cdsp() {
+	pkgdesc="Black Shark 3 CDSP firmware"
+
+	install -Dm644 "$srcdir/sm8250/cdsp.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+slpi() {
+	pkgdesc="Black Shark 3 SLPI firmware"
+
+	install -Dm644 "$srcdir/sm8250/slpi.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+venus() {
+	pkgdesc="Black Shark 3 Venus video firmware"
+
+	install -Dm644 "$srcdir/sm8250/venus.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+touchscreen() {
+	pkgdesc="Black Shark 3 Synaptics touchscreen firmware"
+
+	install -Dm644 "$srcdir/touchscreen/synaptics_reflash_firmware_klein.img" -t \
+		"$subpkgdir/lib/firmware/"
+}
+
+ipa() {
+	pkgdesc="Black Shark 3 IPA firmware"
+
+	install -Dm644 "$srcdir/sm8250/ipa_fws.mbn" -t \
+		"$subpkgdir/lib/firmware/qcom/sm8250/blackshark/klein/"
+}
+
+hexagonfs() {
+	pkgdesc="Black Shark 3 hexagonfs sensor config files"
+
+	mkdir -p "$subpkgdir"/usr/share/qcom/sm8250/blackshark
+	cp -r "$srcdir"/hexagonfs/ \
+		"$subpkgdir"/usr/share/qcom/sm8250/blackshark/klein
+}
+
+modem() {
+	pkgdesc="Black Shark 3 SDX55M modem firmware"
+
+	install -Dm644 "$srcdir"/sdx55m/sbl1.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/qdsp6sw.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/tz.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/hyp.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/aop.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/devcfg.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/multi_image.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/xbl_cfg.elf -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/apps.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/multi_image_qti.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/acdb.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/mdmddr.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/apdp.mbn -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	install -Dm644 "$srcdir"/sdx55m/sec.elf -t \
+		"$subpkgdir"/lib/firmware/qcom/sdx55m/
+	# EFS files (efs1/2/3.bin) are NOT shipped here — they are
+	# device-specific (IMEI, calibration) and must be copied from
+	# the mdm1m9kefs partitions at boot time by the initramfs hook.
+}
+
+initramfs() {
+	pkgdesc="Black Shark 3 modem firmware for initramfs (sbl1.mbn)"
+
+	install -Dm644 "$srcdir/30-modem-firmware.files" \
+		"$subpkgdir/usr/share/mkinitfs/files/30-modem-firmware.files"
+}
+
+sha512sums="
+92983e284389680b148ebd7ebe18996389eb97fc02e076f34b8513418a2754941a4fbbcddade7c4a08d31c09af74aa2f809412bf03e2a4d3b63565f3d5839987  blackshark-klein-firmware.tar.gz
+2b8ec51adb58e9abeab93b751f701a5a4c03b5f9db6f8f04860b9dacd3486a5078cc9bd9b95be76e7ff5228664dbd776db242960abba2edcf00b90abea815b31  30-modem-firmware.files
+"

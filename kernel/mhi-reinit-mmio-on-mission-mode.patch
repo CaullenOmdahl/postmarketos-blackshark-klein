@@ -1,0 +1,74 @@
+From: Caullen Sasnett <caullen@sasnett.dev>
+Subject: [PATCH] bus: mhi: host: re-read doorbell offsets on mission mode
+
+When an MHI device transitions from SBL to AMSS, the device resets its
+MHI state machine and may change the doorbell register offsets (CHDBOFF,
+ERDBOFF).  The kernel caches these offsets during mhi_init_mmio() at
+initial power-up time (when the device is still in SBL), but never
+re-reads them when entering mission mode.
+
+On the Black Shark 3's embedded SDX55M modem, CHDBOFF changes from 0x0
+(SBL) to 0x300 (AMSS) and ERDBOFF changes from 0xb00 to 0x700.  Since
+the kernel continues writing doorbells at the SBL offsets, the modem
+never sees channel START commands and all AMSS channels (IPCR, IP_SW0,
+IP_HW0) time out after 20 seconds.
+
+Fix this by re-reading CHDBOFF and ERDBOFF from MMIO during the mission
+mode transition, and updating all channel and event ring doorbell
+addresses accordingly.  Only doorbell addresses are updated -- no device
+registers are written -- to avoid disrupting the modem's active AMSS
+state.
+
+NOTE: This patch applies on top of mhi-embedded-modem-sbl.patch.
+
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -397,6 +397,8 @@
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	enum mhi_ee_type ee = MHI_EE_MAX, current_ee = mhi_cntrl->ee;
+ 	int i, ret;
++	u32 chdb_off, erdb_off;
++	void __iomem *base = mhi_cntrl->regs;
+
+ 	dev_dbg(dev, "Processing Mission Mode transition\n");
+
+@@ -424,6 +426,39 @@
+ 	if (ret)
+ 		return ret;
+
++	/*
++	 * Re-read doorbell offsets: during SBL-to-AMSS transition the device
++	 * may change CHDBOFF/ERDBOFF.  Only update doorbell addresses in our
++	 * channel and event ring structs -- do NOT re-write device registers
++	 * (CCABAP, ECABAP, MHICFG, etc.) to avoid disrupting AMSS.
++	 */
++	ret = mhi_read_reg(mhi_cntrl, base, CHDBOFF, &chdb_off);
++	if (ret) {
++		dev_err(dev, "Failed to read CHDBOFF in mission mode: %d\n", ret);
++		read_lock_bh(&mhi_cntrl->pm_lock);
++		goto error_mission_mode;
++	}
++
++	ret = mhi_read_reg(mhi_cntrl, base, ERDBOFF, &erdb_off);
++	if (ret) {
++		dev_err(dev, "Failed to read ERDBOFF in mission mode: %d\n", ret);
++		read_lock_bh(&mhi_cntrl->pm_lock);
++		goto error_mission_mode;
++	}
++
++	dev_info(dev, "Mission mode doorbell offsets: CHDBOFF=0x%x ERDBOFF=0x%x\n",
++		 chdb_off, erdb_off);
++
++	for (i = 0; i < mhi_cntrl->max_chan; i++)
++		mhi_cntrl->mhi_chan[i].tre_ring.db_addr =
++			base + chdb_off + i * sizeof(u64);
++
++	mhi_event = mhi_cntrl->mhi_event;
++	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++)
++		if (!mhi_event->offload_ev)
++			mhi_event->ring.db_addr =
++				base + erdb_off + i * sizeof(u64);
++
+ 	read_lock_bh(&mhi_cntrl->pm_lock);
+
+ 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {

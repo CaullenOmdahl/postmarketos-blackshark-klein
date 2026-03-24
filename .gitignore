@@ -1,0 +1,29 @@
+# Firmware blobs (proprietary — extract from stock ROM)
+firmware/**/*.mbn
+firmware/**/*.elf
+firmware/**/*.bin
+firmware/**/*.fw
+firmware/**/*.img
+firmware/**/*.tar.gz
+firmware/stock-images/
+firmware/ota/
+firmware/efs-backup/
+firmware/stock-modem-state/
+firmware/sdx55m-mr6-backup/
+firmware/sdx55m-stock-1.0/
+
+# Build artifacts
+*.o
+*.ko
+*.pyc
+__pycache__/
+
+# IDE / AI assistant
+.claude/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db

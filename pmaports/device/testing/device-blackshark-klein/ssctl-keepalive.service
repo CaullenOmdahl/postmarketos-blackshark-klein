@@ -1,0 +1,14 @@
+[Unit]
+Description=SSCTL keepalive for SDX55M external modem
+After=qrtr-ns.service
+Wants=qrtr-ns.service
+Before=ModemManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssctl-keepalive 16 120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

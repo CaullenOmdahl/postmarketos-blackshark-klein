@@ -1,0 +1,180 @@
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -478,6 +478,30 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++/**
++ * mhi_poll_event_rings - Poll all event rings for pending events
++ * @mhi_cntrl: MHI controller
++ *
++ * MSI workaround: manually check each event ring and schedule its
++ * processing tasklet if events are pending. Use this from a timer
++ * or workqueue when MSI delivery is unreliable.
++ */
++void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl)
++{
++	struct mhi_event *mhi_event = mhi_cntrl->mhi_event;
++	int i;
++
++	if (!mhi_cntrl->mhi_ctxt)
++		return;
++
++	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++) {
++		if (mhi_event->offload_ev)
++			continue;
++		mhi_irq_handler(0, mhi_event);
++	}
++}
++EXPORT_SYMBOL_GPL(mhi_poll_event_rings);
++
+ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
+ {
+ 	struct mhi_controller *mhi_cntrl = priv;
+--- a/drivers/bus/mhi/host/internal.h
++++ b/drivers/bus/mhi/host/internal.h
+@@ -409,6 +409,7 @@
+ irqreturn_t mhi_irq_handler(int irq_number, void *dev);
+ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *dev);
+ irqreturn_t mhi_intvec_handler(int irq_number, void *dev);
++void mhi_poll_event_rings(struct mhi_controller *mhi_cntrl);
+ 
+ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
+ 		struct mhi_buf_info *info, enum mhi_flags flags);
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -16,6 +16,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/timer.h>
+ #include <linux/workqueue.h>
++#include "internal.h"
+ 
+ #define MHI_PCI_DEFAULT_BAR_NUM 0
+ 
+@@ -45,6 +46,7 @@
+  *		   of inband wake support (such as sdx24)
+  * @no_m3: M3 not supported
+  * @async_power_up: Use async power-up (don't wait for mission mode)
++ * @poll_events: Poll event rings (MSI workaround for embedded modems)
+  */
+ struct mhi_pci_dev_info {
+ 	const struct mhi_controller_config *config;
+@@ -58,6 +60,7 @@
+ 	bool sideband_wake;
+ 	bool no_m3;
+ 	bool async_power_up;
++	bool poll_events;
+ };
+ 
+ #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
+@@ -621,6 +624,7 @@
+ 	.mru_default = 32768,
+ 	.sideband_wake = false,
+ 	.async_power_up = true,
++	.poll_events = true,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_foxconn_t99w175_info = {
+@@ -1103,6 +1107,9 @@
+ 	struct pci_saved_state *pci_state;
+ 	struct work_struct recovery_work;
+ 	struct timer_list health_check_timer;
++	struct delayed_work poll_work;
++	const struct mhi_pci_dev_info *info;
++	unsigned long poll_count;
+ 	unsigned long status;
+ };
+ 
+@@ -1362,6 +1368,39 @@
+ 	return ret;
+ }
+ 
++#define MHI_PCI_POLL_INTERVAL_MS	50
++
++#define MHI_PCI_POLL_STATUS_INTERVAL	100	/* log every 100 polls (~5s at 50ms) */
++
++static void mhi_pci_poll_worker(struct work_struct *work)
++{
++	struct mhi_pci_device *mhi_pdev =
++		container_of(work, struct mhi_pci_device, poll_work.work);
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
++
++	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
++		return;
++
++	mhi_poll_event_rings(mhi_cntrl);
++
++	/* Periodic MMIO status dump for debugging modem crashes */
++	if (++mhi_pdev->poll_count % MHI_PCI_POLL_STATUS_INTERVAL == 0) {
++		u32 mhistatus, bhi_ee;
++
++		mhistatus = readl(mhi_cntrl->regs + MHISTATUS);
++		bhi_ee = mhi_cntrl->bhi ? readl(mhi_cntrl->bhi + BHI_EXECENV) : 0xdead;
++
++		dev_info(&pdev->dev,
++			 "POLL[%lu] MHISTATUS=0x%08x BHI_EE=0x%x ee=%d pm=%x\n",
++			 mhi_pdev->poll_count, mhistatus, bhi_ee,
++			 mhi_cntrl->ee, mhi_cntrl->pm_state);
++	}
++
++	schedule_delayed_work(&mhi_pdev->poll_work,
++			      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
++}
++
+ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
+@@ -1379,6 +1402,7 @@
+ 
+ 	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+ 	timer_setup(&mhi_pdev->health_check_timer, health_check, 0);
++	mhi_pdev->info = info;
+ 
+ 	mhi_cntrl_config = info->config;
+ 	mhi_cntrl = &mhi_pdev->mhi_cntrl;
+@@ -1458,6 +1482,14 @@
+ 	/* start health check */
+ 	mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
++	/* Start event ring polling for devices with broken MSI */
++	if (info->poll_events) {
++		INIT_DELAYED_WORK(&mhi_pdev->poll_work, mhi_pci_poll_worker);
++		schedule_delayed_work(&mhi_pdev->poll_work,
++				      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
++		dev_info(&pdev->dev, "Event ring polling enabled\n");
++	}
++
+ 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
+ 	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
+ 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
+@@ -1483,6 +1515,8 @@
+ 
+ 	timer_delete_sync(&mhi_pdev->health_check_timer);
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
++	if (mhi_pdev->info && mhi_pdev->info->poll_events)
++		cancel_delayed_work_sync(&mhi_pdev->poll_work);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+ 		mhi_power_down(mhi_cntrl, true);
+@@ -1621,6 +1655,8 @@
+ 
+ 	timer_delete(&mhi_pdev->health_check_timer);
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
++	if (mhi_pdev->info && mhi_pdev->info->poll_events)
++		cancel_delayed_work_sync(&mhi_pdev->poll_work);
+ 
+ 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+ 			mhi_cntrl->ee != MHI_EE_AMSS)
+@@ -1672,6 +1708,11 @@
+ 	/* Resume health check */
+ 	mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
++	/* Resume event ring polling */
++	if (mhi_pdev->info && mhi_pdev->info->poll_events)
++		schedule_delayed_work(&mhi_pdev->poll_work,
++				      msecs_to_jiffies(MHI_PCI_POLL_INTERVAL_MS));
++
+ 	/* It can be a remote wakeup (no mhi runtime_get), update access time */
+ 	pm_runtime_mark_last_busy(dev);
+ 

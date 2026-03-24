@@ -1,0 +1,13 @@
+[Unit]
+Description=Mount modem_a partition for MCFG carrier configs
+DefaultDependencies=no
+Before=ModemManager.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/modem-partition-mount.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Load MCFG carrier config into SDX55M modem
+After=modem-partition-mount.service modem-efs-load.service
+Before=ModemManager.service
+Wants=modem-partition-mount.service
+# Give modem time to boot to AMSS before trying PDC
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/modem-pdc-config.sh
+TimeoutStartSec=180
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

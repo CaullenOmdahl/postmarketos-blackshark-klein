@@ -1,0 +1,4 @@
+# iio-sensor-proxy with libssc: accelerometer mount matrix
+# Stock LSM6DSO orientation: x=+y, y=-x, z=+z
+# Mount matrix: [0,1,0; -1,0,0; 0,0,1]
+SUBSYSTEM=="misc", KERNEL=="fastrpc-*", ENV{ACCEL_MOUNT_MATRIX}+="0, 1, 0; -1, 0, 0; 0, 0, 1"

@@ -1,0 +1,14 @@
+[Unit]
+Description=USB NCM Networking
+DefaultDependencies=no
+After=sys-kernel-config.mount systemd-modules-load.service
+Before=network-pre.target sshd.service
+Wants=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/usb-networking.sh
+
+[Install]
+WantedBy=sysinit.target

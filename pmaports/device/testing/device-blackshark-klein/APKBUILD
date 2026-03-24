@@ -1,0 +1,270 @@
+# Reference: <https://postmarketos.org/devicepkg>
+pkgname=device-blackshark-klein
+pkgdesc="Black Shark 3"
+pkgver=1
+pkgrel=0
+url="https://postmarketos.org"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck"
+depends="
+	alsa-ucm-conf
+	hexagonrpcd>=0.3.2-r3
+	linux-postmarketos-qcom-sm8250
+	mkbootimg
+	postmarketos-base
+	reboot-mode
+	soc-qcom
+	soc-qcom-modem
+	soc-qcom-pd-mapper
+	soc-qcom-qbootctl
+"
+makedepends="
+	devicepkg-dev
+	dtc
+	linux-headers
+"
+subpackages="
+	$pkgname-nonfree-firmware:nonfree_firmware
+	$pkgname-openrc
+	$pkgname-phosh
+"
+install="$pkgname-openrc.post-install"
+source="
+	81-libssc-blackshark-klein.rules
+	85-modem-sahara.rules
+	99-blackshark-klein.conf
+	99-ufs-tuning.rules
+	deviceinfo
+	doas-nopass.conf
+	hexagonrpcd.confd
+	hexagonrpcd-sdsp-override.conf
+	Klein-HiFi.conf
+	mhi-sahara.c
+	modem-firmware-load.sh
+	modem-efs-load.sh
+	modem-efs-load.service
+	modem-sahara@.service
+	30-modem-sahara.sh
+	80-modem-mm.rules
+	modem-uim-provision.sh
+	msm-modem-uim-override.conf
+	rmtfs-override.conf
+	modules-initfs
+	phoc.ini
+	SM8250-BlackShark-Klein.conf
+	sm8250-blackshark-klein-empty.dts
+	usb-networking.sh
+	usb-networking.service
+	modem-partition-mount.sh
+	modem-partition-mount.service
+	pdc-load-mcfg.c
+	modem-pdc-config.sh
+	modem-pdc-config.service
+	ssctl-keepalive.c
+	ssctl-keepalive.service
+"
+
+build() {
+	devicepkg_build $startdir $pkgname
+
+	dtc -O dtb -o "$srcdir/dtbo.img" -I dts \
+		"$srcdir/sm8250-blackshark-klein-empty.dts"
+
+	# Compile SAHARA firmware download tool
+	${CC:-gcc} -O2 -Wall -o "$srcdir/mhi-sahara" "$srcdir/mhi-sahara.c"
+
+	# Compile PDC MCFG config loader tool
+	${CC:-gcc} -O2 -Wall -o "$srcdir/pdc-load-mcfg" "$srcdir/pdc-load-mcfg.c"
+
+	# Compile SSCTL keepalive tool (sends AFTER_POWERUP to modem's SSCTL service)
+	${CC:-gcc} -O2 -Wall -o "$srcdir/ssctl-keepalive" "$srcdir/ssctl-keepalive.c"
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	install -Dm644 "$srcdir/dtbo.img" "$pkgdir/boot/dtbo.img"
+
+	# Allow passwordless doas for user account (development convenience)
+	install -Dm644 "$srcdir/doas-nopass.conf" \
+		"$pkgdir/etc/doas.d/50-blackshark-klein.conf"
+
+	# Mask unnecessary services for faster boot
+	mkdir -p "$pkgdir/etc/systemd/system"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/usb-moded.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/systemd-time-wait-sync.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/alsa-restore.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/tuned.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/tuned-ppd.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/udisks2.service"
+	ln -s /dev/null "$pkgdir/etc/systemd/system/systemd-oomd.service"
+
+	# ALSA UCM profile for PulseAudio audio routing
+	install -Dm644 "$srcdir/SM8250-BlackShark-Klein.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/conf.d/sm8250/SM8250-BlackShark-Klein.conf"
+	install -Dm644 "$srcdir/Klein-HiFi.conf" \
+		"$pkgdir/usr/share/alsa/ucm2/Qualcomm/sm8250/Klein-HiFi.conf"
+
+	# Hexagonrpcd config for SLPI sensors (OpenRC)
+	install -Dm644 "$srcdir"/hexagonrpcd.confd \
+		"$pkgdir"/usr/share/hexagonrpcd/hexagonrpcd-sdsp.conf
+
+	# Hexagonrpcd systemd override — pass -R with device-specific firmware path
+	install -Dm644 "$srcdir"/hexagonrpcd-sdsp-override.conf \
+		"$pkgdir"/etc/systemd/system/hexagonrpcd-sdsp.service.d/override.conf
+
+	# Sensor mount matrix udev rules
+	install -Dm644 "$srcdir"/81-libssc-blackshark-klein.rules \
+		"$pkgdir"/usr/lib/udev/rules.d/81-libssc-blackshark-klein.rules
+
+	# USB NCM networking service (survives switch_root, replaces usb-moded)
+	install -Dm755 "$srcdir/usb-networking.sh" \
+		"$pkgdir/usr/libexec/usb-networking.sh"
+	install -Dm644 "$srcdir/usb-networking.service" \
+		"$pkgdir/usr/lib/systemd/system/usb-networking.service"
+	mkdir -p "$pkgdir/usr/lib/systemd/system/sysinit.target.wants"
+	ln -s ../usb-networking.service \
+		"$pkgdir/usr/lib/systemd/system/sysinit.target.wants/usb-networking.service"
+
+	# UFS storage tuning (scheduler=none, read_ahead=1024)
+	install -Dm644 "$srcdir/99-ufs-tuning.rules" \
+		"$pkgdir/usr/lib/udev/rules.d/99-ufs-tuning.rules"
+
+	# VM sysctl tuning (dirty writeback, vfs_cache_pressure)
+	install -Dm644 "$srcdir/99-blackshark-klein.conf" \
+		"$pkgdir/etc/sysctl.d/99-blackshark-klein.conf"
+
+	# EFS partition loader — copies real EFS data from mdm1m9kefs partitions
+	# to /lib/firmware/ so SAHARA driver serves real NV data during modem boot
+	install -Dm755 "$srcdir/modem-efs-load.sh" \
+		"$pkgdir/usr/libexec/modem-efs-load.sh"
+	install -Dm644 "$srcdir/modem-efs-load.service" \
+		"$pkgdir/usr/lib/systemd/system/modem-efs-load.service"
+	mkdir -p "$pkgdir/usr/lib/systemd/system/sysinit.target.wants"
+	ln -s ../modem-efs-load.service \
+		"$pkgdir/usr/lib/systemd/system/sysinit.target.wants/modem-efs-load.service"
+
+	# Modem SAHARA hooks-cleanup: load kernel driver after rootfs mount
+	install -Dm755 "$srcdir/30-modem-sahara.sh" \
+		"$pkgdir/usr/share/mkinitfs/hooks-cleanup/30-modem-sahara.sh"
+
+	# Modem SAHARA firmware download tool and service (fallback for userspace)
+	install -Dm755 "$srcdir/mhi-sahara" \
+		"$pkgdir/usr/libexec/mhi-sahara"
+	install -Dm755 "$srcdir/modem-firmware-load.sh" \
+		"$pkgdir/usr/libexec/modem-firmware-load.sh"
+	install -Dm644 "$srcdir/85-modem-sahara.rules" \
+		"$pkgdir/usr/lib/udev/rules.d/85-modem-sahara.rules"
+	install -Dm644 "$srcdir/modem-sahara@.service" \
+		"$pkgdir/usr/lib/systemd/system/modem-sahara@.service"
+
+	# rmtfs override: remove -s flag (no remoteproc for external modem)
+	install -Dm644 "$srcdir/rmtfs-override.conf" \
+		"$pkgdir/etc/systemd/system/rmtfs.service.d/override.conf"
+
+	# UIM provisioning via QRTR (replaces broken msm-modem-uim-selection)
+	install -Dm755 "$srcdir/modem-uim-provision.sh" \
+		"$pkgdir/usr/libexec/modem-uim-provision.sh"
+	install -Dm644 "$srcdir/msm-modem-uim-override.conf" \
+		"$pkgdir/etc/systemd/system/msm-modem-uim-selection.service.d/override.conf"
+
+	# ModemManager udev rule: tag MHI ports for qcom-soc plugin
+	install -Dm644 "$srcdir/80-modem-mm.rules" \
+		"$pkgdir/usr/lib/udev/rules.d/80-modem-mm.rules"
+
+	# Mount modem_a partition for MCFG carrier config access
+	install -Dm755 "$srcdir/modem-partition-mount.sh" \
+		"$pkgdir/usr/libexec/modem-partition-mount.sh"
+	install -Dm644 "$srcdir/modem-partition-mount.service" \
+		"$pkgdir/usr/lib/systemd/system/modem-partition-mount.service"
+	ln -s ../modem-partition-mount.service \
+		"$pkgdir/usr/lib/systemd/system/sysinit.target.wants/modem-partition-mount.service"
+
+	# PDC MCFG config loader (loads carrier configs into modem via QMI PDC over QRTR)
+	install -Dm755 "$srcdir/pdc-load-mcfg" \
+		"$pkgdir/usr/libexec/pdc-load-mcfg"
+
+	# PDC MCFG config loading service (resolves DeviceNotReady QMI 52)
+	install -Dm755 "$srcdir/modem-pdc-config.sh" \
+		"$pkgdir/usr/libexec/modem-pdc-config.sh"
+	install -Dm644 "$srcdir/modem-pdc-config.service" \
+		"$pkgdir/usr/lib/systemd/system/modem-pdc-config.service"
+	mkdir -p "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+	ln -s ../modem-pdc-config.service \
+		"$pkgdir/usr/lib/systemd/system/multi-user.target.wants/modem-pdc-config.service"
+
+	# SSCTL keepalive — sends AFTER_POWERUP to modem SSCTL service (fixes DeviceNotReady)
+	install -Dm755 "$srcdir/ssctl-keepalive" \
+		"$pkgdir/usr/bin/ssctl-keepalive"
+	install -Dm644 "$srcdir/ssctl-keepalive.service" \
+		"$pkgdir/usr/lib/systemd/system/ssctl-keepalive.service"
+	ln -s ../ssctl-keepalive.service \
+		"$pkgdir/usr/lib/systemd/system/multi-user.target.wants/ssctl-keepalive.service"
+}
+
+phosh() {
+	install_if="$pkgname postmarketos-ui-phosh"
+	install -Dm644 "$srcdir"/phoc.ini \
+		"$subpkgdir"/etc/phosh/phoc.ini
+}
+
+openrc() {
+	install_if="$pkgname=$pkgver-r$pkgrel openrc"
+	depends="hexagonrpcd-openrc"
+	mkdir -p "$subpkgdir"
+}
+
+nonfree_firmware() {
+	pkgdesc="Firmware for GPU, WiFi, Modem, etc."
+	depends="
+		firmware-blackshark-klein-adreno
+		firmware-blackshark-klein-adsp
+		firmware-blackshark-klein-cdsp
+		firmware-blackshark-klein-ipa
+		firmware-blackshark-klein-modem
+		firmware-blackshark-klein-slpi
+		firmware-blackshark-klein-venus
+		firmware-blackshark-klein-touchscreen
+		firmware-blackshark-klein-hexagonfs
+		firmware-blackshark-klein-initramfs
+		linux-firmware-ath11k
+		linux-firmware-qca
+	"
+	mkdir "$subpkgdir"
+}
+
+sha512sums="
+562bade5f82122cbf2fdf64bcc820d90a608969e18c15858104f2a1e7c49892736d5bd399ba1dabbef427ff41cc625b31ebeab4878d18b3e6d5d9754cfdb30af  81-libssc-blackshark-klein.rules
+ea4e0ae4fd9e5e68d8e70ff83e4fdc23ee6dd13b5e10e4a9432d53675e63622fe447c1c8a852b7d31d96d238b202a87d706e2d7af1a8fa887e03f88455ff94e7  85-modem-sahara.rules
+eb0cb61dc594afd7e03a75841ac841145f9db56939d3d1e4493dbda6ab64f4d5ae6ddeb601432bf646a05585a9995f6e757e339f5e17328713d9cd8ec6bf3bd8  99-blackshark-klein.conf
+5f73b49c7fddbde6a7d8b77457331c598771a4407311aaf3612b7186ebd5ace6b56c9aa00f49f41bd3192ebd0c86f0dc012872a96d788f3d26bd1d3191020011  99-ufs-tuning.rules
+4c2653814c98b57582b4ab9d830beac2cd069327a6e01d453a8180d2e74aa85c08b778d1899c29ed6d5f182768d48a989ad20cefe9486e7bbe9e8dfe5ed2506a  deviceinfo
+37a26b6b8f2fd9a704edb8a631b7d95504838ba30fed39ed0afd9ea3ff6336fa3fff5262ef0163002a09c3f8926d0ed935c31d8e4d3ec3c2bbc74de1dfb1f9e3  doas-nopass.conf
+09aad5f92267211e82df1090c3d8c8cd9b1507cc7fb11f0951f7b41e08d29b135b037ea25d89f09131f20fd6aad5d90899d9b5658c330d821ce7c0b9d5642f07  hexagonrpcd.confd
+9310bf5be4b09496c106b0887bc7336ef8281aea48bf9164753a53b07b5ca65a8fdcde7165cfd56c81381684e0d3398846aa51321d1434bb79098d56b8fc357f  hexagonrpcd-sdsp-override.conf
+72c4212020a26d487c7add0b272e498e3dc4dce4197cf3a9ae0d3a57fe97c37144da5f51a5cf18c9543af2da236f6b5629618989275b2ede339bad2d2c5094a1  Klein-HiFi.conf
+428a0f15fa9535a50d68217d3a7deffa08a6fb21cf82982d958b468cf7e41797a4599001aab228f00a10013cef1061e0b3f7a87f56ad420a4ad8ed7047de1a8e  mhi-sahara.c
+4ccb71f2184ed56b1da04cffbb869892d99d6a32b76bc11a832e72519ac7b03cc3a901da648e1637ece56296b3c69b9e4a7a5a5e9ccf194c5f5c0dcc82e0c131  modem-firmware-load.sh
+9ad4718131b81474a0c6330164f19ff5e426e94b1318d7e64fff4e4e5fbb29d082e4769d82cb1f211adb7f9acc527490345c798aa41b7ac91ae550b083564e58  modem-efs-load.sh
+6bb169e473433065e4d0c3931da1ced3dda4f80d7df9d32f4f3f3c4994ae4a8061da46c9ede1803990d16ddf705b8387dcd4e2235749e793ebdd7756d7f6f274  modem-efs-load.service
+f660e7dcf80528e4d2c0eab202f692619c21b1e74f6c58d2cef19bf44deae512412cd707996319f17d7528b0b02ae46b9f0000ef019178e2411840f121562d83  modem-sahara@.service
+39d86ac1547ca659c0bc815573a2d3dc53be6fcb383de466416e45c0756a042ce96592fd44ad03ecfb33b95091901e8835fcfe638d4409c114a9850bf28aa8c6  30-modem-sahara.sh
+db5d20620f6475c097e1a84ec44ef730dcbdb82be4f2507ecf808ab88083b9c8e298ca97ec31e9c3acf7b84db7f324bf1e18d8bf88e6888f2e469794648652d6  80-modem-mm.rules
+c5498d2754a6efbebda02586b4fb57314e54ae899a9d596e14e1e2f0f3b079dcc36dd441fd6d02430afef5f752feb0a5d011ce482e43ee190d01092f94bc1f85  modem-uim-provision.sh
+ce1469efb3357b9d39ef654ea7c891730df2cb01743752c1a6260cfd6e601cf8eaa21ec43d1ffcf3165a51829ccc7bd381d6063f4c0d9370b46f522b342b3bea  msm-modem-uim-override.conf
+97ed1a46fdf7b1f2cc4d675bb0e2724a399f8136589d611caf49ee9424ee62b8bb97966def83210d24826cac977b903162fec4f23c1416d79e264f1efd098a46  rmtfs-override.conf
+34081318fd8562bd27eb9594cb81618a5de216d80f6f4ce0dae731c43db986dd467c7a3e772d91085865044e38e2e34de72d04b00cab276c9770c97a8ba80797  modules-initfs
+cef2fd633cddbcf4ac9b4d2fa6bf3a1e3e8d810a2ea8050767fe649d289db753662821d5e41e2c8d20fb9c765c1babcb6a4d95e4c9345f5ea32d1b1d2b1e5126  phoc.ini
+341ff432016b95387175c6a35d3a46d5a2c276a6179a4814a90433b8bfa140f8cfdd890f25b2f81b305f4fbbf93cc46cd3a16b3d570bfb565c0965af2055ced7  SM8250-BlackShark-Klein.conf
+32f76ce6cf7eb5df53b3f60ca36adc6da3a85c3e4e9ce701c7ca6859e658e0c0410305d5bd86585a88262c39269b72f4bb59ba1775eff597a51c65980d244ba2  sm8250-blackshark-klein-empty.dts
+aa9681518566342141bc3416b880e040eb9dc1ca77517004601fce6e77767c09747fad634f46d89b234098a029818829cb2df52382ee6c2430da50e0eb185d1f  usb-networking.sh
+f7f0e4fa2deb9112c780b60655320423528dfe6c39002002f5637963a86e46f28b977a0b7a946227eaccae501f41c402a5c1caef96c6cda2ba70bbdd199b8e9c  usb-networking.service
+5c7fa85bce4e1fedf4f46f8520abae44c4242d9d96d686ae98db8fab5a431ad7edc1c8fee0a4cc4ecb3f16400d2ac559868c69f8d9d260eb4c5e1674b1df87ef  modem-partition-mount.sh
+4f0d42bf3b39727676de94d62cf0e7abfa85919da71b022853bd4b3f2cab0d60f324ebca98a974e1781a4ed8e4b701bddf5ee22cbde2f3be357d1b9c5b66422f  modem-partition-mount.service
+f859c7ce4f22afc2a57340aeb55938e74f6da0f0ed28db64b4951ad0e73e4c45b515066b293bff1ff616ba29a922716c48c0ef5c9c48c8d64dbe767e0ffd94de  pdc-load-mcfg.c
+e8e606f3b05e647af04f86e71f2855e4b9c15d6709f829eaaa528345b613d5f8bfb7bfb017f032251b7ecd7284326ac4bf4e316a8e4f94f16dbaf545ffa8a54e  modem-pdc-config.sh
+c503508d300e434fe2d6e4c573a6eb8912f7191d496c457bc060a0e41cc355d4ec9b089497eba93ed8e3e3ab35cff65d1ea3dba40c09dfdac0b0890e19b9b576  modem-pdc-config.service
+84e525edb0b3081b130be47bb5080fc1e5fc6b4137397bf864a31c8054c93b309b64fa58f824dd15fe339306ff3e4bbd24491df2e84e21cc43540fb117ba0f0d  ssctl-keepalive.c
+b87af6722d05c78e81c37a8d70fb861fd1a5e06c4957189f79e172053a36cd60d3d665a8060517f89b66d94f166aa0cbb0c68915aa4eabb4ef99c6342b8dde36  ssctl-keepalive.service
+"

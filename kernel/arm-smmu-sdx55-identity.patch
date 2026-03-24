@@ -1,0 +1,32 @@
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -1613,6 +1613,29 @@
+ 
+ 	list_add_tail(&region->list, head);
+ 
++	/*
++	 * Embedded SDX55M modem on PCIe2 (PCI domain 2): the modem's SBL
++	 * firmware performs DMA to fixed physical addresses (0xaf400000)
++	 * set up by the bootloader. Create identity mappings (IOVA == PA)
++	 * so these accesses succeed through the translated SMMU domain.
++	 * The translated domain is required for BHI firmware upload (the
++	 * DMA API must allocate IOVAs within the modem's PCIe inbound
++	 * window at 0x20000000-0x3FFFFFFF).
++	 */
++	if (dev_is_pci(dev)) {
++		struct pci_dev *pdev = to_pci_dev(dev);
++
++		if (pci_domain_nr(pdev->bus) == 2) {
++			int mprot = IOMMU_READ | IOMMU_WRITE;
++
++			region = iommu_alloc_resv_region(0xaf000000,
++					0x01000000, mprot,
++					IOMMU_RESV_DIRECT, GFP_KERNEL);
++			if (region)
++				list_add_tail(&region->list, head);
++		}
++	}
++
+ 	iommu_dma_get_resv_regions(dev, head);
+ }
+ 

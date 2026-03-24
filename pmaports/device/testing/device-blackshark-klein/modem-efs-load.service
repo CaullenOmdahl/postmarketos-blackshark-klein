@@ -1,0 +1,13 @@
+[Unit]
+Description=Load external modem EFS partitions into firmware directory
+DefaultDependencies=no
+Before=rmtfs.service ModemManager.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/modem-efs-load.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
